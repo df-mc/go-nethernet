@@ -164,8 +164,8 @@ func (c *Client) PingContext(ctx context.Context, address string) ([]byte, error
 
 // ProbeRequest builds the GET request a client sends to discover NetherNet signaling at endpoint:
 // GET {endpoint}/v1/join with [ClientConfig.ClientInfo] and this Client's network ID as query
-// parameters, in the client's key order (version, protocol, platform, id). A zero ClientInfo omits
-// the query. The request is returned unsent so the caller drives it with its own HTTP client,
+// parameters, in the client's key order (version, protocol, platform, id), after any query endpoint
+// already has. A zero ClientInfo adds none. The request is returned unsent so the caller drives it with its own HTTP client,
 // timeout and body handling. The id equals [Client.NetworkID], so a server sees the same id on the
 // probe and on the offer [Client.Signal] posts.
 func (c *Client) ProbeRequest(ctx context.Context, endpoint string) (*http.Request, error) {
