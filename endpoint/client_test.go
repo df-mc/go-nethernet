@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -300,6 +301,32 @@ func TestClientProbeRequest(t *testing.T) {
 				t.Fatalf("query = %q, want %q", req.URL.RawQuery, test.wantQuery)
 			}
 		})
+	}
+}
+
+// An endpoint's own query reaches the probe and status request, as it reaches Signal's offer.
+func TestClientProbeKeepsEndpointQuery(t *testing.T) {
+	client := ClientConfig{NetworkID: "123", ClientInfo: ClientInfo{Version: "1.26.60", Protocol: 2225, Platform: 1}}.New()
+	const want = "token=x&version=1.26.60&protocol=2225&platform=1&id=123"
+	req, err := client.ProbeRequest(context.Background(), "https://example.com:19132?token=x")
+	if err != nil {
+		t.Fatalf("ProbeRequest() error = %v", err)
+	}
+	if req.URL.Path != "/v1/join" || req.URL.RawQuery != want {
+		t.Fatalf("probe = %s, want path /v1/join and query %q", req.URL, want)
+	}
+
+	requests := make(chan *url.URL, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.URL
+		_, _ = io.WriteString(w, "{}")
+	}))
+	defer server.Close()
+	if _, err := client.Status(context.Background(), server.URL+"?token=x"); err != nil {
+		t.Fatalf("Status() error = %v", err)
+	}
+	if got := <-requests; got.Path != "/v1/join" || got.RawQuery != want {
+		t.Fatalf("status request = %s, want path /v1/join and query %q", got, want)
 	}
 }
 

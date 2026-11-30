@@ -173,17 +173,31 @@ func (c *Client) ProbeRequest(ctx context.Context, endpoint string) (*http.Reque
 	if !info.zero() && !info.Valid() {
 		return nil, errors.New("nethernet/endpoint: malformed ClientConfig.ClientInfo")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"/v1/join", nil)
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("parse endpoint: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.probeURL(u).String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("make request: %w", err)
 	}
-	if info.Valid() {
-		q := info.query()
-		q.Add("id", c.NetworkID())
-		req.URL.RawQuery = q.Encode()
-	}
 	req.Header.Set("User-Agent", "libhttpclient/1.0.0.0")
 	return req, nil
+}
+
+// probeURL returns base's /v1/join URL with ClientInfo and the network ID after any query base
+// already has, which Signal keeps too.
+func (c *Client) probeURL(base *url.URL) *url.URL {
+	u := base.JoinPath("/v1/join")
+	if c.conf.ClientInfo.Valid() {
+		q := c.conf.ClientInfo.query()
+		q.Add("id", c.NetworkID())
+		if u.RawQuery != "" {
+			u.RawQuery += "&"
+		}
+		u.RawQuery += q.Encode()
+	}
+	return u
 }
 
 // Status sends a ping request to the given address and returns the
@@ -195,19 +209,12 @@ func (c *Client) Status(ctx context.Context, address string) (Status, error) {
 	if err != nil {
 		return Status{}, fmt.Errorf("parse address: %w", err)
 	}
-	requestURL := u.JoinPath("/v1/join")
-
 	info := c.conf.ClientInfo
 	if !info.zero() && !info.Valid() {
 		return Status{}, errors.New("nethernet/endpoint: malformed ClientConfig.ClientInfo")
 	}
-	if info.Valid() {
-		q := info.query()
-		q.Add("id", c.NetworkID())
-		requestURL.RawQuery = q.Encode()
-	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.probeURL(u).String(), nil)
 	if err != nil {
 		return Status{}, fmt.Errorf("make request: %w", err)
 	}
