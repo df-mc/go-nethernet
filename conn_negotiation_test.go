@@ -1,10 +1,13 @@
 package nethernet
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -609,7 +612,7 @@ func TestAbortEndsCloseWaitingForAcknowledgement(t *testing.T) {
 }
 
 // dialPair returns a dialed Conn and the Conn its Listener accepted, both closed on cleanup.
-func dialPair(t *testing.T) (dialed, accepted net.Conn) {
+func dialPair(t testing.TB) (dialed, accepted net.Conn) {
 	t.Helper()
 	client, server := newMemorySignalingPair("1", "2")
 	t.Cleanup(client.close)
@@ -649,4 +652,192 @@ func dialPair(t *testing.T) (dialed, accepted net.Conn) {
 	}
 	t.Cleanup(func() { _ = accepted.Close() })
 	return dialed, accepted
+}
+
+// TestSendKeepsMessageBoundaries covers segment framing: each message, segmented or not, arrives
+// whole and alone, including after a larger one was framed.
+func TestSendKeepsMessageBoundaries(t *testing.T) {
+	dialed, accepted := dialPair(t)
+	sender, receiver := dialed.(*Conn), accepted.(*Conn)
+	const segmentSize = 16
+	sender.maxSegmentPayload.Store(segmentSize)
+
+	for _, size := range []int{1, segmentSize - 1, segmentSize, segmentSize + 1, 5*segmentSize + 3, 2, 1000, segmentSize} {
+		want := make([]byte, size)
+		for i := range want {
+			want[i] = byte(size + i)
+		}
+		if n, err := sender.Write(want); err != nil || n != size {
+			t.Fatalf("Write(%d bytes) = %d, %v", size, n, err)
+		}
+		got, err := receiver.ReadPacket()
+		if err != nil {
+			t.Fatalf("ReadPacket() error = %v", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("ReadPacket() = %v, want %v", got, want)
+		}
+	}
+}
+
+// A large message must not leave its segment-sized frame cached on the data channel.
+func TestSendDropsOversizedFrameBuffer(t *testing.T) {
+	dialed, accepted := dialPair(t)
+	sender, receiver := dialed.(*Conn), accepted.(*Conn)
+	for _, size := range []int{maxCachedFrame * 4, 1} {
+		if _, err := sender.Write(make([]byte, size)); err != nil {
+			t.Fatalf("Write(%d bytes) error = %v", size, err)
+		}
+		if _, err := receiver.ReadPacket(); err != nil {
+			t.Fatalf("ReadPacket() error = %v", err)
+		}
+		if c := cap(sender.channel(MessageReliabilityReliable).sendBuf); c > maxCachedFrame {
+			t.Fatalf("after %d-byte Write, cached frame buffer cap = %d, want <= %d", size, c, maxCachedFrame)
+		}
+	}
+}
+
+// A frame that fits the cache must not outgrow it, or every later frame of that size allocates again.
+func TestSendCachesFramesUpToLimit(t *testing.T) {
+	dialed, accepted := dialPair(t)
+	sender, receiver := dialed.(*Conn), accepted.(*Conn)
+	for _, size := range []int{13 << 10, 15 << 10} {
+		if _, err := sender.Write(make([]byte, size)); err != nil {
+			t.Fatalf("Write(%d bytes) error = %v", size, err)
+		}
+		if _, err := receiver.ReadPacket(); err != nil {
+			t.Fatalf("ReadPacket() error = %v", err)
+		}
+		if c := cap(sender.channel(MessageReliabilityReliable).sendBuf); c <= size {
+			t.Fatalf("after %d-byte Write, cached frame buffer cap = %d, want > %d", size, c, size)
+		}
+	}
+}
+
+// Segments larger than the cache share one frame buffer within a Send.
+func TestSendReusesFrameAcrossSegments(t *testing.T) {
+	dialed, accepted := dialPair(t)
+	sender, receiver := dialed.(*Conn), accepted.(*Conn)
+	segment := int(sender.maxSegmentPayload.Load())
+	data := make([]byte, 4*segment)
+
+	defer func(rate int) { runtime.MemProfileRate = rate }(runtime.MemProfileRate)
+	runtime.MemProfileRate = 1
+	before := sendAllocBytes()
+	if _, err := sender.Write(data); err != nil {
+		t.Fatalf("Write() error = %v", err)
+	}
+	allocated := sendAllocBytes() - before
+	if _, err := receiver.ReadPacket(); err != nil {
+		t.Fatalf("ReadPacket() error = %v", err)
+	}
+	if allocated > int64(2*segment) {
+		t.Fatalf("Send allocated %d bytes for 4 segments of %d, want one frame", allocated, segment)
+	}
+}
+
+// sendAllocBytes returns the bytes allocated so far directly by Conn.Send, from the heap profile.
+func sendAllocBytes() (n int64) {
+	runtime.GC() // The profile covers allocations up to the last completed GC.
+	records := make([]runtime.MemProfileRecord, 1<<16)
+	count, ok := runtime.MemProfile(records, true)
+	if !ok {
+		panic("memory profile buffer too small")
+	}
+	for _, r := range records[:count] {
+		frames := runtime.CallersFrames(r.Stack())
+		for {
+			f, more := frames.Next()
+			if !strings.HasPrefix(f.Function, "runtime.") {
+				if strings.HasSuffix(f.Function, ".(*Conn).Send") {
+					n += r.AllocBytes
+				}
+				break
+			}
+			if !more {
+				break
+			}
+		}
+	}
+	return n
+}
+
+// TestConcurrentSendAndClose covers senders sharing a data channel: segments must not interleave,
+// and a Close racing with them must not race their writes.
+func TestConcurrentSendAndClose(t *testing.T) {
+	dialed, accepted := dialPair(t)
+	sender, receiver := dialed.(*Conn), accepted.(*Conn)
+	sender.maxSegmentPayload.Store(8)
+
+	const senders, messages = 4, 50
+	var wg sync.WaitGroup
+	for s := range senders {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for m := range messages {
+				msg := fmt.Appendf(nil, "sender %d message %d %s", s, m, bytes.Repeat([]byte{byte('a' + s)}, m))
+				if _, err := sender.Write(msg); err != nil {
+					t.Errorf("Write() error = %v", err)
+					_ = receiver.Close() // Ends the reader, which would otherwise wait for the missing packets.
+					return
+				}
+			}
+		}()
+	}
+	seen := make(map[string]bool)
+	for range senders * messages {
+		pk, err := receiver.ReadPacket()
+		if err != nil {
+			t.Errorf("ReadPacket() error = %v", err)
+			break
+		}
+		var s, m int
+		if _, err := fmt.Sscanf(string(pk), "sender %d message %d", &s, &m); err != nil {
+			t.Fatalf("ReadPacket() = %q: %v", pk, err)
+		}
+		if want := fmt.Sprintf("sender %d message %d %s", s, m, bytes.Repeat([]byte{byte('a' + s)}, m)); string(pk) != want || seen[want] {
+			t.Fatalf("ReadPacket() = %q, want %q once", pk, want)
+		}
+		seen[string(pk)] = true
+	}
+	wg.Wait()
+
+	for range senders {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				if _, err := sender.Write([]byte("after close starts, long enough to segment")); err != nil {
+					if !errors.Is(err, net.ErrClosed) {
+						t.Errorf("Write() during Close error = %v, want net.ErrClosed", err)
+					}
+					return
+				}
+			}
+		}()
+	}
+	_ = sender.Abort()
+	wg.Wait()
+}
+
+// BenchmarkSendReceive measures one message sent and received over loopback.
+func BenchmarkSendReceive(b *testing.B) {
+	for _, size := range []int{256, 4 << 10, 64 << 10, maxMessageSize + 1000} {
+		b.Run(fmt.Sprintf("%dB", size), func(b *testing.B) {
+			dialed, accepted := dialPair(b)
+			sender, receiver := dialed.(*Conn), accepted.(*Conn)
+			msg := make([]byte, size)
+			b.SetBytes(int64(size))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := sender.Write(msg); err != nil {
+					b.Fatal(err)
+				}
+				if pk, err := receiver.ReadPacket(); err != nil || len(pk) != size {
+					b.Fatalf("ReadPacket() = %d bytes, %v", len(pk), err)
+				}
+			}
+		})
+	}
 }
