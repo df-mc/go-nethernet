@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"slices"
 )
 
 // Packet describes a packet used in LAN discovery.
@@ -24,28 +23,26 @@ type Packet interface {
 
 // Marshal encodes the packet into the bytes with using the sender ID.
 func Marshal(pk Packet, senderID uint64) []byte {
-	buf := &bytes.Buffer{}
-	marshal(buf, pk, senderID)
-
-	b := encrypt(buf.Bytes())
+	payload := marshalPayload(pk, senderID)
+	b := encrypt(payload)
 
 	hash := hmac.New(sha256.New, key[:])
-	hash.Write(buf.Bytes())
+	hash.Write(payload)
 	b = append(hash.Sum(nil), b...)
 	return b
 }
 
-// marshal writes the given packet with the header containing the given sender ID.
-func marshal(w io.Writer, pk Packet, senderID uint64) {
+// marshalPayload encodes the packet with its length prefix and Header, without encrypting it.
+func marshalPayload(pk Packet, senderID uint64) []byte {
 	buf := &bytes.Buffer{}
+
 	h := &Header{
 		PacketID: pk.ID(),
 		SenderID: senderID,
-		// The vanilla client seems to set this to true for every packet
-		// including non-reliable ones.
-		Reliable: true,
+		Version:  discoveryVersion,
 	}
 	h.Write(buf)
+
 	pk.Write(buf)
 
 	// Vanilla counts the whole decrypted payload, including this prefix.
@@ -53,52 +50,39 @@ func marshal(w io.Writer, pk Packet, senderID uint64) {
 	if m, ok := pk.(*MessagePacket); ok {
 		length = messageHeaderLength + declaredMessageLength(m.Data)
 	}
-	_ = binary.Write(w, binary.LittleEndian, uint16(length))
-	_, _ = buf.WriteTo(w)
+	return append(
+		binary.LittleEndian.AppendUint16(nil, uint16(length)),
+		buf.Bytes()...,
+	)
 }
 
 // Unmarshal decodes the packet from the bytes and returns them with an ID of the sender
 // which has sent the packet. An error may be returned during decoding the content.
 func Unmarshal(b []byte) (Packet, uint64, error) {
+	pk, h, err := unmarshal(b)
+	return pk, h.SenderID, err
+}
+
+// unmarshal decodes the packet from the bytes and returns it with its Header.
+func unmarshal(b []byte) (Packet, Header, error) {
 	if len(b) < 32 {
-		return nil, 0, io.ErrUnexpectedEOF
+		return nil, Header{}, io.ErrUnexpectedEOF
 	}
 	payload, err := decrypt(b[32:])
 	if err != nil {
-		return nil, 0, fmt.Errorf("decrypt: %w", err)
+		return nil, Header{}, fmt.Errorf("decrypt: %w", err)
 	}
 
 	hash := hmac.New(sha256.New, key[:])
 	hash.Write(payload)
 	if checksum := hash.Sum(nil); !bytes.Equal(b[:32], checksum) {
-		return nil, 0, fmt.Errorf("checksum mismatch: %x != %x", b[:32], checksum)
+		return nil, Header{}, fmt.Errorf("checksum mismatch: %x != %x", b[:32], checksum)
 	}
-	if len(payload) < 4 {
-		return nil, 0, io.ErrUnexpectedEOF
+	h, body, err := readPayload(payload)
+	if err != nil {
+		return nil, Header{}, err
 	}
-	return unmarshal(bytes.NewBuffer(payload))
-}
 
-// unmarshal decodes the packet and sender ID from the raw bytes passed.
-// A list of expected packet IDs may be listed as the variadic parameters.
-func unmarshal(r io.Reader, expectedIDs ...uint16) (Packet, uint64, error) {
-	var length uint16
-	if err := binary.Read(r, binary.LittleEndian, &length); err != nil {
-		return nil, 0, fmt.Errorf("read length: %w", err)
-	}
-	if l, ok := r.(interface {
-		Len() int
-	}); ok && l.Len()+2 < int(length) {
-		return nil, 0, fmt.Errorf("payload length %d is less than declared %d", l.Len(), length)
-	}
-	h := &Header{}
-	if err := h.Read(r); err != nil {
-		return nil, 0, fmt.Errorf("read header: %w", err)
-	}
-	if len(expectedIDs) > 0 && !slices.Contains(expectedIDs, h.PacketID) {
-		return nil, 0, fmt.Errorf("unexpected packet ID: %d", h.PacketID)
-	}
-	var reliable bool
 	var pk Packet
 	switch h.PacketID {
 	case IDRequestPacket:
@@ -108,36 +92,44 @@ func unmarshal(r io.Reader, expectedIDs ...uint16) (Packet, uint64, error) {
 	case IDMessagePacket:
 		pk = &MessagePacket{}
 	case IDReliablePacket:
-		pk, reliable = &ReliablePacket{}, true
+		pk = &ReliablePacket{}
 	case IDAcknowledgementPacket:
-		pk, reliable = &AcknowledgementPacket{}, true
+		pk = &AcknowledgementPacket{}
 	default:
-		return nil, h.SenderID, fmt.Errorf("unknown packet ID: %d", h.PacketID)
+		return nil, h, fmt.Errorf("unknown packet ID: %d", h.PacketID)
 	}
-	if !h.Reliable && reliable {
-		return nil, h.SenderID, fmt.Errorf("reliable packet without reliable flag: %T", pk)
+	if err := pk.Read(body); err != nil {
+		return nil, h, err
 	}
-	if err := pk.Read(r); err != nil {
-		return nil, h.SenderID, err
-	}
-	return pk, h.SenderID, nil
+	return pk, h, nil
 }
 
-// readBytes skips a uint32 length prefix and returns every byte after it,
+// readPayload checks the length prefix of a decrypted payload and decodes its Header.
+// The returned [io.Reader] holds the packet data that follows.
+func readPayload(payload []byte) (Header, io.Reader, error) {
+	if len(payload) < 4 {
+		return Header{}, nil, io.ErrUnexpectedEOF
+	}
+	// Vanilla drops payloads shorter than their declared length but reads past it.
+	if declared := binary.LittleEndian.Uint16(payload); len(payload) < int(declared) {
+		return Header{}, nil, fmt.Errorf("payload length %d is less than declared %d", len(payload), declared)
+	}
+	buf := bytes.NewBuffer(payload[2:])
+	var h Header
+	if err := h.Read(buf); err != nil {
+		return Header{}, nil, fmt.Errorf("read header: %w", err)
+	}
+	return h, buf, nil
+}
+
+// readRemaining skips a uint32 length prefix and returns every byte after it,
 // since vanilla ignores that prefix and reads to the end of the payload.
-func readBytes(r io.Reader) ([]byte, error) {
+func readRemaining(r io.Reader) ([]byte, error) {
 	var length uint32
 	if err := binary.Read(r, binary.LittleEndian, &length); err != nil {
 		return nil, fmt.Errorf("read length: %w", err)
 	}
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return nil, fmt.Errorf("read payload: %w", err)
-	}
-	if n := len(data); int(length) > n {
-		return nil, fmt.Errorf("payload is shorter than declared length: %d", n)
-	}
-	return data, nil
+	return io.ReadAll(r)
 }
 
 // writeBytes writes bytes into the [io.Writer] prefixed with a length for the generic type (uint32 or uint8).
@@ -154,6 +146,9 @@ const (
 	IDAcknowledgementPacket
 )
 
+// discoveryVersion is the Header.Version vanilla writes in every packet since 1.26.70.
+const discoveryVersion = 1
+
 // Header describes the binary structure of the initial bytes of a packet
 // transmitted during LAN discovery.
 type Header struct {
@@ -161,10 +156,9 @@ type Header struct {
 	PacketID uint16
 	// SenderID is the ID of the network that sent the packet.
 	SenderID uint64
-	// Reliable indicates whether this packet is reliable.
-	// Reliable and Acknowledgement packets need this field to be set to
-	// true, otherwise clients will reject them.
-	Reliable bool
+	// Version is the discovery version of the sender. Peers older than 1.26.70 write zero and
+	// ignore the field when reading. Only peers with a non-zero version support [ReliablePacket].
+	Version uint64
 }
 
 // Read reads and decodes the Header from the [io.Reader].
@@ -175,13 +169,10 @@ func (h *Header) Read(r io.Reader) error {
 	if err := binary.Read(r, binary.LittleEndian, &h.SenderID); err != nil {
 		return fmt.Errorf("read sender ID: %w", err)
 	}
-	if err := binary.Read(r, binary.LittleEndian, &h.Reliable); err != nil {
-		return fmt.Errorf("read reliable: %w", err)
+	if err := binary.Read(r, binary.LittleEndian, &h.Version); err != nil {
+		return fmt.Errorf("read version: %w", err)
 	}
-	b := make([]byte, 7)
-	if _, err := r.Read(b); err != nil {
-		return err
-	}
+
 	return nil
 }
 
@@ -189,6 +180,5 @@ func (h *Header) Read(r io.Reader) error {
 func (h *Header) Write(w io.Writer) {
 	_ = binary.Write(w, binary.LittleEndian, h.PacketID)
 	_ = binary.Write(w, binary.LittleEndian, h.SenderID)
-	_ = binary.Write(w, binary.LittleEndian, h.Reliable)
-	_, _ = w.Write(make([]byte, 7))
+	_ = binary.Write(w, binary.LittleEndian, h.Version)
 }

@@ -18,6 +18,8 @@ func TestPacketIDsStayStable(t *testing.T) {
 		{name: "request", got: IDRequestPacket, want: 0},
 		{name: "response", got: IDResponsePacket, want: 1},
 		{name: "message", got: IDMessagePacket, want: 2},
+		{name: "reliable", got: IDReliablePacket, want: 3},
+		{name: "acknowledgement", got: IDAcknowledgementPacket, want: 4},
 	}
 
 	for _, tt := range tests {
