@@ -56,8 +56,6 @@ func (pk *ReliablePacket) Read(r io.Reader) error {
 
 // Write ...
 func (pk *ReliablePacket) Write(w io.Writer) {
-	_ = binary.Write(w, binary.LittleEndian, pk.RecipientID)
-	_ = binary.Write(w, binary.LittleEndian, pk.Nonce)
-	_ = binary.Write(w, binary.LittleEndian, pk.Sequence)
+	_ = binary.Write(w, binary.LittleEndian, [3]uint64{pk.RecipientID, pk.Nonce, pk.Sequence})
 	_, _ = w.Write(marshalPayload(&pk.Message, pk.SenderID))
 }

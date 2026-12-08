@@ -76,7 +76,6 @@ func (conf ListenConfig) Listen(addr string) (*Listener, error) {
 		responses: make(map[uint64]response),
 
 		nonce:    rand.Uint64(),
-		pending:  make(map[reliableKey]chan struct{}),
 		received: make(map[reliableKey]time.Time),
 
 		closed: make(chan struct{}),
@@ -127,11 +126,10 @@ type Listener struct {
 	// nonce and sequence identify each ReliablePacket sent by the Listener.
 	nonce    uint64
 	sequence atomic.Uint64
-	// pending holds a channel for each ReliablePacket sent, which is closed once it is acknowledged.
-	// received holds the time each ReliablePacket first arrived. Both are guarded by reliableMu.
-	pending    map[reliableKey]chan struct{}
-	received   map[reliableKey]time.Time
-	reliableMu sync.Mutex
+	// pending holds the reliableKey of each ReliablePacket sent that is not acknowledged yet.
+	pending sync.Map
+	// received holds the time each ReliablePacket first arrived. Only the listen goroutine uses it.
+	received map[reliableKey]time.Time
 
 	// closed is a channel that is closed when the Listener closes.
 	closed chan struct{}

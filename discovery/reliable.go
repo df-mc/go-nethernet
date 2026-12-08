@@ -1,7 +1,6 @@
 package discovery
 
 import (
-	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -33,7 +32,8 @@ const (
 	// receivedLifetime is how long a received ReliablePacket is remembered to recognise its
 	// repeats. It is well above the sum of resendDelays.
 	receivedLifetime = 15 * time.Second
-	// maxReceived limits how many received packets are remembered at once.
+	// maxReceived limits how many received packets are remembered at once. The oldest is forgotten
+	// for a new one, so that a peer sending too many cannot block the others.
 	maxReceived = 1024
 )
 
@@ -49,39 +49,29 @@ func (l *Listener) writeReliable(msg *MessagePacket, addr net.Addr) error {
 		Message:     *msg,
 	}, l.conf.NetworkID)
 
-	acknowledged := make(chan struct{})
-	l.reliableMu.Lock()
-	l.pending[k] = acknowledged
-	l.reliableMu.Unlock()
-
+	l.pending.Store(k, nil)
 	if _, err := l.conn.WriteTo(b, addr); err != nil {
-		l.forget(k)
+		l.pending.Delete(k)
 		return err
 	}
-	go l.resend(k, b, addr, acknowledged)
+	go l.resend(k, b, addr)
 	return nil
 }
 
 // resend repeats an encoded ReliablePacket after each of resendDelays until it is acknowledged.
-func (l *Listener) resend(k reliableKey, b []byte, addr net.Addr, acknowledged <-chan struct{}) {
-	defer l.forget(k)
+func (l *Listener) resend(k reliableKey, b []byte, addr net.Addr) {
+	defer l.pending.Delete(k)
 	for _, delay := range resendDelays {
 		select {
-		case <-acknowledged:
-			return
 		case <-l.closed:
 			return
 		case <-time.After(delay):
-			_, _ = l.conn.WriteTo(b, addr)
 		}
+		if _, ok := l.pending.Load(k); !ok {
+			return
+		}
+		_, _ = l.conn.WriteTo(b, addr)
 	}
-}
-
-// forget stops expecting an acknowledgement for the key.
-func (l *Listener) forget(k reliableKey) {
-	l.reliableMu.Lock()
-	delete(l.pending, k)
-	l.reliableMu.Unlock()
 }
 
 // handleReliable acknowledges a ReliablePacket and handles its message the first time it arrives.
@@ -95,10 +85,7 @@ func (l *Listener) handleReliable(pk *ReliablePacket, h Header, addr net.Addr) e
 	if pk.SenderID != h.SenderID {
 		return fmt.Errorf("encapsulated sender ID %d does not match %d", pk.SenderID, h.SenderID)
 	}
-	first, err := l.receive(reliableKey{peerID: h.SenderID, nonce: pk.Nonce, sequence: pk.Sequence}, time.Now())
-	if err != nil {
-		return err
-	}
+	first := l.receive(reliableKey{peerID: h.SenderID, nonce: pk.Nonce, sequence: pk.Sequence}, time.Now())
 	if err := l.write(&AcknowledgementPacket{
 		RecipientID: h.SenderID,
 		Nonce:       pk.Nonce,
@@ -114,33 +101,30 @@ func (l *Listener) handleReliable(pk *ReliablePacket, h Header, addr net.Addr) e
 }
 
 // receive remembers a ReliablePacket that arrived at now and reports whether it is the first with its key.
-func (l *Listener) receive(k reliableKey, now time.Time) (first bool, err error) {
-	l.reliableMu.Lock()
-	defer l.reliableMu.Unlock()
+func (l *Listener) receive(k reliableKey, now time.Time) (first bool) {
 	maps.DeleteFunc(l.received, func(_ reliableKey, t time.Time) bool {
 		return now.Sub(t) > receivedLifetime
 	})
 	if _, ok := l.received[k]; ok {
-		return false, nil
+		return false
 	}
 	if len(l.received) >= maxReceived {
-		return false, errors.New("too many reliable packets received")
+		oldest, oldestTime := k, now
+		for other, t := range l.received {
+			if !t.After(oldestTime) {
+				oldest, oldestTime = other, t
+			}
+		}
+		delete(l.received, oldest)
 	}
 	l.received[k] = now
-	return true, nil
+	return true
 }
 
 // handleAcknowledgement stops repeating the ReliablePacket that was acknowledged.
 // A repeat is acknowledged too, so an unknown key is not an error.
 func (l *Listener) handleAcknowledgement(pk *AcknowledgementPacket, senderID uint64) {
-	if pk.RecipientID != l.conf.NetworkID {
-		return
-	}
-	k := reliableKey{peerID: senderID, nonce: pk.Nonce, sequence: pk.Sequence}
-	l.reliableMu.Lock()
-	defer l.reliableMu.Unlock()
-	if acknowledged, ok := l.pending[k]; ok {
-		close(acknowledged)
-		delete(l.pending, k)
+	if pk.RecipientID == l.conf.NetworkID {
+		l.pending.Delete(reliableKey{peerID: senderID, nonce: pk.Nonce, sequence: pk.Sequence})
 	}
 }
