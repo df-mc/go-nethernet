@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/pion/sdp/v3"
-	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v5"
 )
 
 // Dialer encapsulates options for establishing a connection with a NetherNet network through [Dialer.DialContext]
@@ -30,8 +30,9 @@ type Dialer struct {
 	Log *slog.Logger
 
 	// API specifies custom configuration for WebRTC transports and data channels. If nil, a new [webrtc.API] will be
-	// set from [webrtc.NewAPI]. The [webrtc.SettingEngine] of the API should not allow detaching data channels, as it requires
-	// additional steps on the Conn (which cannot be determined by the Conn).
+	// built from [NewSettingEngine]; a custom API should start from it too, to keep vanilla's SCTP receive window.
+	// The [webrtc.SettingEngine] of the API should not allow detaching data channels, as it requires additional
+	// steps on the Conn (which cannot be determined by the Conn).
 	API *webrtc.API
 
 	// Identity specifies the identity presented to the remote peer during
@@ -146,7 +147,7 @@ func (d Dialer) DialContext(ctx context.Context, networkID string, signaling Sig
 		d.ConnectionID = rand.Uint64()
 	}
 	if d.API == nil {
-		d.API = webrtc.NewAPI()
+		d.API = webrtc.NewAPI(webrtc.WithSettingEngine(NewSettingEngine()))
 	}
 	if d.Log == nil {
 		d.Log = slog.Default()
@@ -292,27 +293,13 @@ func (d Dialer) DialContext(ctx context.Context, networkID string, signaling Sig
 
 				go d.handleConn(c, signals)
 
-				select {
-				case <-c.ctx.Done():
-					return nil, context.Cause(c.ctx)
-				case <-ctx.Done():
-					if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				if err := d.startTransports(ctx, c, desc); err != nil {
+					if errors.Is(err, context.DeadlineExceeded) {
 						d.signalError(signaling, networkID, ErrorCodeInactivityTimeout)
 					}
-					if err := context.Cause(c.ctx); err != nil {
-						return nil, err
-					}
-					return nil, ctx.Err()
-				case <-c.candidateReceived:
-					c.log.Debug("received first candidate")
-					if err := d.startTransports(ctx, c, desc); err != nil {
-						if errors.Is(err, context.DeadlineExceeded) {
-							d.signalError(signaling, networkID, ErrorCodeInactivityTimeout)
-						}
-						return nil, fmt.Errorf("start transports: %w", err)
-					}
-					return c, nil
+					return nil, fmt.Errorf("start transports: %w", err)
 				}
+				return c, nil
 			default:
 				err = c.handleSignal(signal)
 				if err != nil {

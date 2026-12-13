@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v5"
 )
 
 func TestListenerTimeoutReplyUsesConnContext(t *testing.T) {
@@ -160,7 +160,7 @@ func TestListenerNonTrickleGatheringDoesNotBlockOtherOffers(t *testing.T) {
 	t.Cleanup(base.close)
 	responses := make(chan Signal, 4)
 	signaling := &firstOfferSTUNSignaling{Signaling: listenerResponseSignaling{base, responses}, url: "stun:" + stun.LocalAddr().String()}
-	var settings webrtc.SettingEngine
+	settings := NewSettingEngine()
 	settings.SetIncludeLoopbackCandidate(true)
 	settings.SetSTUNGatherTimeout(time.Minute)
 	l, err := (ListenConfig{
@@ -551,11 +551,6 @@ func TestListenerPendingOwnerHandlesDirectSignalsAndDuplicates(t *testing.T) {
 	if !l.NotifySignal(&Signal{Type: SignalTypeCandidate, ConnectionID: 1, NetworkID: "remote", Data: "candidate:1 1 udp 2130706431 127.0.0.1 9 typ host"}) {
 		t.Fatal("candidate was rejected after Conn publication")
 	}
-	select {
-	case <-conn.candidateReceived:
-	default:
-		t.Fatal("NotifySignal returned before delivering the candidate")
-	}
 	if !l.NotifySignal(&Signal{Type: SignalTypeError, ConnectionID: 1, NetworkID: "remote", Data: strconv.Itoa(ErrorCodeGenericFailure)}) {
 		t.Fatal("remote error was rejected")
 	}
@@ -735,6 +730,22 @@ func TestAcceptedConnUsesNegotiatedMessageSize(t *testing.T) {
 	checkConnPayload(t, serverConn, clientConn, bytes.Repeat([]byte{0x5a}, 2048))
 }
 
+// Default APIs advertise vanilla's SCTP receive window to the peer, not pion's 1 MiB.
+func TestDefaultAPIsAdvertiseVanillaReceiveWindow(t *testing.T) {
+	client, server := newMemorySignalingPair("client", "server")
+	t.Cleanup(client.close)
+	t.Cleanup(server.close)
+
+	_, clientConn, serverConn := dialAcceptedListener(t, client, server)
+	// Each side's ReceiverWindow is the window its peer last advertised, less any message the peer
+	// had not yet read, such as a data channel open.
+	for name, conn := range map[string]*Conn{"dialer": serverConn, "listener": clientConn} {
+		if got := conn.sctp.Stats().ReceiverWindow; got > vanillaSCTPReceiveWindow || got+64<<10 < vanillaSCTPReceiveWindow {
+			t.Errorf("%s advertised a %d byte receive window, want %d", name, got, vanillaSCTPReceiveWindow)
+		}
+	}
+}
+
 func TestListenerIgnoresMalformedDeferredSignals(t *testing.T) {
 	for _, kind := range []string{SignalTypeCandidate, SignalTypeError} {
 		t.Run(kind, func(t *testing.T) {
@@ -897,7 +908,12 @@ func (s listenerResponseSignaling) Signal(ctx context.Context, signal *Signal) e
 // dialAcceptedListener establishes a real WebRTC connection and owns its cleanup.
 func dialAcceptedListener(t *testing.T, client, server Signaling) (*Listener, *Conn, *Conn) {
 	t.Helper()
-	l, err := (ListenConfig{AllowAnonymous: true}).Listen(server)
+	return dialAcceptedListenerWithAPI(t, client, server, nil)
+}
+
+func dialAcceptedListenerWithAPI(t *testing.T, client, server Signaling, api *webrtc.API) (*Listener, *Conn, *Conn) {
+	t.Helper()
+	l, err := (ListenConfig{AllowAnonymous: true, API: api}).Listen(server)
 	if err != nil {
 		t.Fatalf("Listen() error = %v", err)
 	}
@@ -918,7 +934,7 @@ func dialAcceptedListener(t *testing.T, client, server Signaling) (*Listener, *C
 			_ = conn.Close()
 		}
 	}()
-	clientConn, err := (Dialer{}).DialContext(ctx, server.NetworkID(), client)
+	clientConn, err := (Dialer{API: api}).DialContext(ctx, server.NetworkID(), client)
 	if err != nil {
 		t.Fatalf("DialContext() error = %v", err)
 	}

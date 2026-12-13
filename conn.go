@@ -19,9 +19,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/pion/ice/v4"
+	"github.com/pion/ice/v5"
 	"github.com/pion/sdp/v3"
-	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v5"
 )
 
 // Conn is an implementation of [net.Conn] for a peer connection between a specific remote
@@ -53,10 +53,6 @@ type Conn struct {
 
 	// publicKey is the public key which identifies the remote entity behind this Conn.
 	publicKey *ecdsa.PublicKey
-
-	// candidateReceived notifies that the first candidate is received from the other
-	// end, indicating that the Conn is ready to start its transports.
-	candidateReceived chan struct{}
 
 	// candidates includes all [webrtc.ICECandidate] signaled from the remote connection.
 	// New candidates are appended atomically to the slice. It is guarded by candidatesMu.
@@ -223,14 +219,22 @@ func (conn *Conn) Send(data []byte, reliability MessageReliability) (n int, err 
 			return 0, fmt.Errorf("data too large: %d bytes requires %d segments (max %d)", len(data), totalSegments, math.MaxUint8)
 		}
 
+		buf := d.sendBuf
 		remaining := totalSegments - 1
 		for i := 0; i < len(data); i += segmentSize {
 			frag := data[i:min(len(data), i+segmentSize)]
-			if err := d.Send(append([]byte{uint8(remaining)}, frag...)); err != nil {
+			if cap(buf) <= len(frag) {
+				buf = make([]byte, 0, len(frag)+1) // Sized exactly, so a frame that fits the cache never grows past it.
+			}
+			frame := append(append(buf[:0], uint8(remaining)), frag...)
+			if err := d.Send(frame); err != nil {
 				return n, fmt.Errorf("write segment #%d: %w", totalSegments-1-remaining, closedWriteError(err))
 			}
 			n += len(frag)
 			remaining--
+		}
+		if cap(buf) <= maxCachedFrame {
+			d.sendBuf = buf // A larger frame is reused across segments but not kept, so it does not pin a full segment.
 		}
 		return n, nil
 	}
@@ -561,8 +565,13 @@ func parseRemoteCandidate(data string) (webrtc.ICECandidate, error) {
 		Typ:        webrtc.ICECandidateType(candidate.Type()),
 		TCPType:    candidate.TCPType().String(),
 	}
-	if r := candidate.RelatedAddress(); r != nil {
-		i.RelatedAddress, i.RelatedPort = r.Address, uint16(r.Port)
+	if addr, ok := candidate.GetExtension("raddr"); ok {
+		port, _ := candidate.GetExtension("rport")
+		n, err := strconv.ParseUint(port.Value, 10, 16)
+		if err != nil {
+			return webrtc.ICECandidate{}, fmt.Errorf("parse related port: %w", err)
+		}
+		i.RelatedAddress, i.RelatedPort = addr.Value, uint16(n)
 	}
 	return i, nil
 }
@@ -577,10 +586,6 @@ func (conn *Conn) addRemoteCandidate(candidate webrtc.ICECandidate) error {
 
 	conn.candidatesMu.Lock()
 	defer conn.candidatesMu.Unlock()
-
-	if len(conn.candidates) == 0 {
-		close(conn.candidateReceived)
-	}
 	conn.candidates = append(conn.candidates, candidate)
 	return nil
 }
@@ -589,6 +594,17 @@ func (conn *Conn) addRemoteCandidate(candidate webrtc.ICECandidate) error {
 // This is 256KB (262144 bytes) minus 1 byte for the segment counter,
 // matching the 'a=max-message-size' value in the SDP sent by vanilla peer connections.
 const maxMessageSize = 262143
+
+// vanillaSCTPReceiveWindow is libwebrtc's dcsctp receive buffer, which vanilla peers advertise in the SCTP INIT
+// in place of pion's 1 MiB. A message is delivered only once all of its fragments fit the buffer.
+const vanillaSCTPReceiveWindow = 5 << 20
+
+// NewSettingEngine returns a [webrtc.SettingEngine] with vanilla's SCTP receive window.
+func NewSettingEngine() webrtc.SettingEngine {
+	var settings webrtc.SettingEngine
+	settings.SetSCTPMaxReceiveBufferSize(vanillaSCTPReceiveWindow)
+	return settings
+}
 
 // ParseDescription parses a [sdp.SessionDescription] signaled from a remote connection.
 // It transforms the fields of the [sdp.SessionDescription] into a Description, which can be
@@ -1027,8 +1043,6 @@ func newConn(api *webrtc.API, gathererOpts webrtc.ICEGatherOptions, id uint64, n
 			DTLS: dtlsParams,
 			SCTP: sctpCapabilities,
 		},
-
-		candidateReceived: make(chan struct{}),
 
 		negotiator: n,
 

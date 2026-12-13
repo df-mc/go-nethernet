@@ -1,6 +1,6 @@
 package nethernet
 
-import "github.com/pion/webrtc/v4"
+import "github.com/pion/webrtc/v5"
 
 // Credentials holds the configuration for ICE servers used for gathering local ICE candidates.
 type Credentials struct {
