@@ -42,6 +42,14 @@ type ListenConfig struct {
 	Log *slog.Logger
 }
 
+// Listen starts listening on the specified address using a zero ListenConfig.
+// An empty address binds port 7551 or else an ephemeral port, so requests sent
+// to 7551 only reach the first Listener on a host. Any other address either binds
+// or returns an error.
+func Listen(addr string) (*Listener, error) {
+	return ListenConfig{}.Listen(addr)
+}
+
 // Listen starts listening on the specified address. An empty address binds port 7551 or else an ephemeral
 // port, so requests sent to 7551 only reach the first Listener on a host.
 // Any other address either binds or returns an error.
