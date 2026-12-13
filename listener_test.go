@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v5"
 )
 
 func TestListenerTimeoutReplyUsesConnContext(t *testing.T) {
@@ -897,7 +897,12 @@ func (s listenerResponseSignaling) Signal(ctx context.Context, signal *Signal) e
 // dialAcceptedListener establishes a real WebRTC connection and owns its cleanup.
 func dialAcceptedListener(t *testing.T, client, server Signaling) (*Listener, *Conn, *Conn) {
 	t.Helper()
-	l, err := (ListenConfig{AllowAnonymous: true}).Listen(server)
+	return dialAcceptedListenerWithAPI(t, client, server, nil)
+}
+
+func dialAcceptedListenerWithAPI(t *testing.T, client, server Signaling, api *webrtc.API) (*Listener, *Conn, *Conn) {
+	t.Helper()
+	l, err := (ListenConfig{AllowAnonymous: true, API: api}).Listen(server)
 	if err != nil {
 		t.Fatalf("Listen() error = %v", err)
 	}
@@ -918,7 +923,7 @@ func dialAcceptedListener(t *testing.T, client, server Signaling) (*Listener, *C
 			_ = conn.Close()
 		}
 	}()
-	clientConn, err := (Dialer{}).DialContext(ctx, server.NetworkID(), client)
+	clientConn, err := (Dialer{API: api}).DialContext(ctx, server.NetworkID(), client)
 	if err != nil {
 		t.Fatalf("DialContext() error = %v", err)
 	}
