@@ -395,26 +395,30 @@ func TestParseDescriptionReadsSessionLevelTransportAttributes(t *testing.T) {
 			if desc.DTLS.Role != test.role || desc.DTLS.Fingerprints[0].Value != test.value {
 				t.Fatalf("DTLS parameters = %+v, want role %v and fingerprint %q", desc.DTLS, test.role, test.value)
 			}
+			if desc.SCTP.MaxMessageSize != 262144 {
+				t.Fatalf("MaxMessageSize = %d, want 262144", desc.SCTP.MaxMessageSize)
+			}
 		})
 	}
 }
 
 // A description without max-message-size uses the RFC's default, and empty credentials stay missing.
 func TestParseDescriptionDefaultsAndEmptyCredentials(t *testing.T) {
+	const dtls = "a=fingerprint:sha-256 AA\r\na=setup:active\r\n"
 	parsed := &sdp.SessionDescription{}
-	if err := parsed.UnmarshalString(sdpDescriptionText("a=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\na=setup:active\r\n", "")); err != nil {
+	if err := parsed.UnmarshalString(sdpDescriptionText("a=ice-ufrag:u\r\na=ice-pwd:p\r\n"+dtls, "")); err != nil {
 		t.Fatalf("UnmarshalString: %v", err)
 	}
 	desc, err := ParseDescription(parsed)
 	if err != nil {
 		t.Fatalf("ParseDescription: %v", err)
 	}
-	if desc.SCTP.MaxMessageSize != defaultSCTPMaxMessageSize {
-		t.Fatalf("MaxMessageSize = %d, want %d", desc.SCTP.MaxMessageSize, defaultSCTPMaxMessageSize)
+	if desc.SCTP.MaxMessageSize != 65536 {
+		t.Fatalf("MaxMessageSize = %d, want 65536", desc.SCTP.MaxMessageSize)
 	}
 
 	empty := &sdp.SessionDescription{}
-	if err := empty.UnmarshalString(sdpDescriptionText("a=ice-ufrag:\r\na=ice-pwd:p\r\n", "")); err != nil {
+	if err := empty.UnmarshalString(sdpDescriptionText("a=ice-ufrag:\r\na=ice-pwd:p\r\n"+dtls, "")); err != nil {
 		t.Fatalf("UnmarshalString: %v", err)
 	}
 	if _, err := ParseDescription(empty); err == nil {

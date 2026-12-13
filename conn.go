@@ -606,12 +606,8 @@ func NewSettingEngine() webrtc.SettingEngine {
 	return settings
 }
 
-// ParseDescription parses a [sdp.SessionDescription] signaled from a remote connection.
-// It transforms the fields of the [sdp.SessionDescription] into a Description, which can be
-// used to start ICE, DTLS, and SCTP transports for a Conn.
-//
-// The function ensures for required attributes: 'ice-ufrag', 'ice-pwd','fingerprint', 'setup'
-// and 'max-message-size'. An error may be returned if any of these attributes are missing or invalid.
+// ParseDescription returns the remote transport parameters for a single media section.
+// Non-empty media-level ICE credentials and DTLS attributes override session defaults.
 func ParseDescription(d *sdp.SessionDescription) (*Description, error) {
 	if len(d.MediaDescriptions) != 1 {
 		return nil, fmt.Errorf("unexpected number of media descriptions: %d, expected 1", len(d.MediaDescriptions))
@@ -667,7 +663,8 @@ func ParseDescription(d *sdp.SessionDescription) (*Description, error) {
 		return nil, fmt.Errorf("invalid setup attribute: %s", attr)
 	}
 
-	maxMessageSize := uint64(defaultSCTPMaxMessageSize)
+	// RFC 8841 §6.1 defaults to 64 KiB. Passing zero to Pion would lose one byte.
+	maxMessageSize := uint64(64 << 10)
 	if attr, ok = m.Attribute("max-message-size"); ok {
 		var err error
 		if maxMessageSize, err = strconv.ParseUint(attr, 10, 32); err != nil {
@@ -711,9 +708,6 @@ func ParseDescription(d *sdp.SessionDescription) (*Description, error) {
 		Candidates: candidates,
 	}, nil
 }
-
-// defaultSCTPMaxMessageSize is the size RFC 8841 assumes when a description has no max-message-size.
-const defaultSCTPMaxMessageSize = 65536
 
 // descriptionAttribute returns the non-empty media-level value of key, or the session-level one libwebrtc also accepts.
 func descriptionAttribute(d *sdp.SessionDescription, m *sdp.MediaDescription, key string) (string, bool) {
