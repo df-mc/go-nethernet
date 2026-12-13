@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"net"
+	"reflect"
 	"runtime"
 	"testing"
 	"time"
 
 	"github.com/pion/sdp/v3"
-	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v5"
 )
 
 func TestClosedWriteError(t *testing.T) {
@@ -142,6 +143,20 @@ func TestIsTerminalICEState(t *testing.T) {
 	}
 }
 
+func TestParseRemoteCandidateRelatedAddress(t *testing.T) {
+	const relay = "candidate:1 1 udp 1234 192.0.2.1 5000 typ relay raddr 192.0.2.2 rport "
+	got, err := parseRemoteCandidate(relay + "6000 generation 0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RelatedAddress != "192.0.2.2" || got.RelatedPort != 6000 {
+		t.Fatalf("related address = %s:%d, want 192.0.2.2:6000", got.RelatedAddress, got.RelatedPort)
+	}
+	if _, err := parseRemoteCandidate(relay + "65536"); err == nil {
+		t.Fatal("accepted an out-of-range related port")
+	}
+}
+
 func TestDescriptionDefaultCandidate(t *testing.T) {
 	relay := webrtc.ICECandidate{
 		Protocol:  webrtc.ICEProtocolUDP,
@@ -263,7 +278,7 @@ func TestDescriptionDefaultCandidate(t *testing.T) {
 			if ok != test.wantOK {
 				t.Fatalf("defaultCandidate() selection = %t, want %t", ok, test.wantOK)
 			}
-			if ok && got != test.want {
+			if ok && !reflect.DeepEqual(got, test.want) {
 				t.Fatalf("defaultCandidate() = %+v, want %+v", got, test.want)
 			}
 		})
@@ -353,7 +368,13 @@ func TestLatencyExcludesDelayedAcknowledgement(t *testing.T) {
 	client, server := newMemorySignalingPair("client", "server")
 	t.Cleanup(client.close)
 	t.Cleanup(server.close)
-	_, clientConn, serverConn := dialAcceptedListener(t, client, server)
+
+	// Keep the latency sample on loopback even on hosts with multiple interfaces.
+	var settings webrtc.SettingEngine
+	settings.SetIncludeLoopbackCandidate(true)
+	settings.SetIPFilter(func(info webrtc.IPFilterInfo) bool { return info.IP.IsLoopback() })
+	api := webrtc.NewAPI(webrtc.WithSettingEngine(settings))
+	_, clientConn, serverConn := dialAcceptedListenerWithAPI(t, client, server, api)
 
 	// A receiver acknowledges every second packet at once and holds the acknowledgement of the
 	// other until the next one arrives (RFC 9260 section 6.2). Paced one-way messages, like a

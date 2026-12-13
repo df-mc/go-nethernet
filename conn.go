@@ -19,9 +19,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/pion/ice/v4"
+	"github.com/pion/ice/v5"
 	"github.com/pion/sdp/v3"
-	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v5"
 )
 
 // Conn is an implementation of [net.Conn] for a peer connection between a specific remote
@@ -561,8 +561,13 @@ func parseRemoteCandidate(data string) (webrtc.ICECandidate, error) {
 		Typ:        webrtc.ICECandidateType(candidate.Type()),
 		TCPType:    candidate.TCPType().String(),
 	}
-	if r := candidate.RelatedAddress(); r != nil {
-		i.RelatedAddress, i.RelatedPort = r.Address, uint16(r.Port)
+	if addr, ok := candidate.GetExtension("raddr"); ok {
+		port, _ := candidate.GetExtension("rport")
+		n, err := strconv.ParseUint(port.Value, 10, 16)
+		if err != nil {
+			return webrtc.ICECandidate{}, fmt.Errorf("parse related port: %w", err)
+		}
+		i.RelatedAddress, i.RelatedPort = addr.Value, uint16(n)
 	}
 	return i, nil
 }

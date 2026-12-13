@@ -5,7 +5,7 @@ import (
 	"io"
 	"sync"
 
-	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v5"
 )
 
 // MessageReliability represents the reliability of messages sent in a data channel.
