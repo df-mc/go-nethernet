@@ -54,10 +54,6 @@ type Conn struct {
 	// publicKey is the public key which identifies the remote entity behind this Conn.
 	publicKey *ecdsa.PublicKey
 
-	// candidateReceived notifies that the first candidate is received from the other
-	// end, indicating that the Conn is ready to start its transports.
-	candidateReceived chan struct{}
-
 	// candidates includes all [webrtc.ICECandidate] signaled from the remote connection.
 	// New candidates are appended atomically to the slice. It is guarded by candidatesMu.
 	candidates []webrtc.ICECandidate
@@ -590,10 +586,6 @@ func (conn *Conn) addRemoteCandidate(candidate webrtc.ICECandidate) error {
 
 	conn.candidatesMu.Lock()
 	defer conn.candidatesMu.Unlock()
-
-	if len(conn.candidates) == 0 {
-		close(conn.candidateReceived)
-	}
 	conn.candidates = append(conn.candidates, candidate)
 	return nil
 }
@@ -1015,8 +1007,6 @@ func newConn(api *webrtc.API, gathererOpts webrtc.ICEGatherOptions, id uint64, n
 			DTLS: dtlsParams,
 			SCTP: sctpCapabilities,
 		},
-
-		candidateReceived: make(chan struct{}),
 
 		negotiator: n,
 

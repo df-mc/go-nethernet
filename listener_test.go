@@ -551,11 +551,6 @@ func TestListenerPendingOwnerHandlesDirectSignalsAndDuplicates(t *testing.T) {
 	if !l.NotifySignal(&Signal{Type: SignalTypeCandidate, ConnectionID: 1, NetworkID: "remote", Data: "candidate:1 1 udp 2130706431 127.0.0.1 9 typ host"}) {
 		t.Fatal("candidate was rejected after Conn publication")
 	}
-	select {
-	case <-conn.candidateReceived:
-	default:
-		t.Fatal("NotifySignal returned before delivering the candidate")
-	}
 	if !l.NotifySignal(&Signal{Type: SignalTypeError, ConnectionID: 1, NetworkID: "remote", Data: strconv.Itoa(ErrorCodeGenericFailure)}) {
 		t.Fatal("remote error was rejected")
 	}

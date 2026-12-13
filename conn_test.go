@@ -399,7 +399,6 @@ func TestLatencyExcludesDelayedAcknowledgement(t *testing.T) {
 		checkConnPayload(t, clientConn, serverConn, []byte("tick"))
 		<-ticker.C
 	}
-
 	// Host candidates on one machine answer ICE connectivity checks far within this bound.
 	const limit = interval / 5
 	if latency := clientConn.Latency(); latency <= 0 || latency >= limit {

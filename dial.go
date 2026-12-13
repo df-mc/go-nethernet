@@ -291,27 +291,13 @@ func (d Dialer) DialContext(ctx context.Context, networkID string, signaling Sig
 
 				go d.handleConn(c, signals)
 
-				select {
-				case <-c.ctx.Done():
-					return nil, context.Cause(c.ctx)
-				case <-ctx.Done():
-					if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				if err := d.startTransports(ctx, c, desc); err != nil {
+					if errors.Is(err, context.DeadlineExceeded) {
 						d.signalError(signaling, networkID, ErrorCodeInactivityTimeout)
 					}
-					if err := context.Cause(c.ctx); err != nil {
-						return nil, err
-					}
-					return nil, ctx.Err()
-				case <-c.candidateReceived:
-					c.log.Debug("received first candidate")
-					if err := d.startTransports(ctx, c, desc); err != nil {
-						if errors.Is(err, context.DeadlineExceeded) {
-							d.signalError(signaling, networkID, ErrorCodeInactivityTimeout)
-						}
-						return nil, fmt.Errorf("start transports: %w", err)
-					}
-					return c, nil
+					return nil, fmt.Errorf("start transports: %w", err)
 				}
+				return c, nil
 			default:
 				err = c.handleSignal(signal)
 				if err != nil {
