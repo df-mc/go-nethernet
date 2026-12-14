@@ -85,26 +85,20 @@ func TestHostInterfaces(t *testing.T) {
 			[]*transport.Interface{testInterface(t, "en0", running, macGlobal+"/64", privateGlobal+"/64")},
 			[]string{"en0 " + privateGlobal},
 		},
-		// An address of another prefix does not reach what the MAC-derived one does.
-		"MAC-derived as the only global address": {
+		"MAC-derived as the only address of its prefix": {
 			[]*transport.Interface{testInterface(t, "en0", running, macGlobal+"/64", linkLocal+"/64", privateLocal+"/64")},
-			[]string{"en0 " + macGlobal, "en0 " + privateLocal, "en0 " + linkLocal},
+			[]string{"en0 " + privateLocal, "en0 " + linkLocal},
 		},
-		"MAC-derived beside a global address of another prefix": {
-			[]*transport.Interface{testInterface(t, "eth0", running, "2001:db8:2017:1:1223:45ff:fe67:8990/64", "2001:db8:3027:8::5/64")},
-			[]string{"eth0 2001:db8:2017:1:1223:45ff:fe67:8990", "eth0 2001:db8:3027:8::5"},
-		},
-		"MAC-derived replaced in one prefix only": {
-			[]*transport.Interface{testInterface(t, "en0", running, macGlobal+"/64", macLocal+"/64", privateLocal+"/64")},
-			[]string{"en0 " + macGlobal, "en0 " + privateLocal},
-		},
-		"private address of its prefix on another adapter": {
+		"MAC-derived as the only address of the interface": {
 			[]*transport.Interface{
 				testInterface(t, "en0", running, macGlobal+"/64"),
-				testInterface(t, "en1", running, privateGlobal+"/64"),
-				testInterface(t, "lo0", running|net.FlagLoopback, "::1/128"),
+				testInterface(t, "en1", running, "192.168.1.20/24", privateGlobal+"/64"),
 			},
-			[]string{"en0 " + macGlobal, "en1 " + privateGlobal, "lo0 ::1"},
+			[]string{"en1 192.168.1.20", "en1 " + privateGlobal},
+		},
+		"MAC-derived in every prefix": {
+			[]*transport.Interface{testInterface(t, "en0", running, "192.168.1.20/24", macGlobal+"/64", macLocal+"/64", "fe80::21c:91ff:fe5e:7d10/64")},
+			[]string{"en0 192.168.1.20"},
 		},
 		"locally administered MAC": {
 			[]*transport.Interface{testInterface(t, "en0", running, "2001:db8:1:2:1c:91ff:fe5e:7d10/64", privateGlobal+"/64")},
@@ -180,6 +174,9 @@ func stunProbes(t *testing.T) (server string, sockets func(requestType uint16) i
 func TestGatherOnManyAdapters(t *testing.T) {
 	all := []*transport.Interface{
 		testInterface(t, "en0", running, "192.168.1.20/24", "2001:db8:1:2:8d4f:6a1b:22c9:5e03/64", "2001:db8:1:2:21c:91ff:fe5e:7d10/64", "0.0.0.5/8"),
+		// MAC-derived addresses with no other address in their prefix, or on their adapter.
+		testInterface(t, "en1", running, "2001:db8:5:6:21c:91ff:fe5e:7d11/64"),
+		testInterface(t, "en2", running, "10.0.0.9/24", "fd12:3456:789a:1:21c:91ff:fe5e:7d12/64"),
 		testInterface(t, "utun4", running|net.FlagPointToPoint, "100.64.0.7/32", "fd7a:115c:a1e0::7/48"),
 		testInterface(t, "vmnet8", running, "172.16.80.1/24"),
 		testInterface(t, "vboxnet0", running, "192.168.56.1/24"),
@@ -187,7 +184,7 @@ func TestGatherOnManyAdapters(t *testing.T) {
 	for i := range 16 {
 		all = append(all, testInterface(t, fmt.Sprintf("bridge%d", 100+i), net.FlagUp, fmt.Sprintf("172.%d.0.1/16", 18+i), fmt.Sprintf("fd00:%d::1/64", 18+i)))
 	}
-	want := []string{"100.64.0.7", "192.168.1.20", "2001:db8:1:2:8d4f:6a1b:22c9:5e03", "fd7a:115c:a1e0::7"}
+	want := []string{"10.0.0.9", "100.64.0.7", "192.168.1.20", "2001:db8:1:2:8d4f:6a1b:22c9:5e03", "fd7a:115c:a1e0::7"}
 
 	server, sockets := stunProbes(t)
 	settings := NewSettingEngine()
