@@ -623,25 +623,6 @@ func (*hostNet) Interfaces() ([]*transport.Interface, error) {
 	return hostInterfaces(all), nil
 }
 
-func (n *hostNet) InterfaceByIndex(index int) (*transport.Interface, error) {
-	return n.lookup(func(ifc *transport.Interface) bool { return ifc.Index == index })
-}
-
-func (n *hostNet) InterfaceByName(name string) (*transport.Interface, error) {
-	return n.lookup(func(ifc *transport.Interface) bool { return ifc.Name == name })
-}
-
-func (n *hostNet) lookup(match func(*transport.Interface) bool) (*transport.Interface, error) {
-	ifaces, err := n.Interfaces()
-	if err != nil {
-		return nil, err
-	}
-	if i := slices.IndexFunc(ifaces, match); i >= 0 {
-		return ifaces[i], nil
-	}
-	return nil, transport.ErrInterfaceNotFound
-}
-
 // hostInterfaces returns the running interfaces of all, without the host-only adapters of virtual machines,
 // each with the addresses that hostAddress keeps.
 func hostInterfaces(all []*transport.Interface) []*transport.Interface {
