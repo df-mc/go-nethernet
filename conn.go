@@ -601,9 +601,9 @@ const maxMessageSize = 262143
 // in place of pion's 1 MiB. A message is delivered only once all of its fragments fit the buffer.
 const vanillaSCTPReceiveWindow = 5 << 20
 
-// NewSettingEngine returns a [webrtc.SettingEngine] with vanilla's SCTP receive window, and a network that offers
-// no host candidate for a stopped or virtual machine adapter, or for a MAC-derived IPv6 address, even where that
-// is the machine's only IPv6 address. SetNet on the result replaces that network.
+// NewSettingEngine returns a [webrtc.SettingEngine] with vanilla's SCTP receive window and a network that skips
+// stopped interfaces, known VM adapters and MAC-derived IPv6 addresses. Use SetNet to override the network
+// if this removes the only IPv6 route.
 func NewSettingEngine() webrtc.SettingEngine {
 	var settings webrtc.SettingEngine
 	settings.SetSCTPMaxReceiveBufferSize(vanillaSCTPReceiveWindow)
@@ -630,7 +630,8 @@ func hostInterfaces(all []*transport.Interface) []*transport.Interface {
 	hosts := make([]*transport.Interface, 0, len(all))
 	for _, ifc := range all {
 		name := ifc.Name
-		if ifc.Flags&net.FlagRunning == 0 || strings.HasPrefix(name, "vmnet") || strings.HasPrefix(name, "vnic") || strings.HasPrefix(name, "vboxnet") {
+		if ifc.Flags&net.FlagRunning == 0 || strings.HasPrefix(name, "vmnet") || strings.HasPrefix(name, "vnic") ||
+			strings.HasPrefix(name, "vboxnet") || strings.HasPrefix(name, "VMware Network Adapter") {
 			continue
 		}
 		host := transport.NewInterface(ifc.Interface)

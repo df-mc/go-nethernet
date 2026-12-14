@@ -20,11 +20,15 @@ import (
 
 const running = net.FlagUp | net.FlagRunning
 
-// testInterface returns an interface holding the addresses in CIDR notation.
+// Windows reports anycast addresses without a prefix length.
 func testInterface(t *testing.T, name string, flags net.Flags, cidrs ...string) *transport.Interface {
 	t.Helper()
 	ifc := transport.NewInterface(net.Interface{Name: name, Flags: flags})
 	for _, cidr := range cidrs {
+		if !strings.Contains(cidr, "/") {
+			ifc.AddAddress(&net.IPAddr{IP: net.ParseIP(cidr)})
+			continue
+		}
 		ip, ipNet, err := net.ParseCIDR(cidr)
 		if err != nil {
 			t.Fatal(err)
@@ -70,8 +74,17 @@ func TestHostInterfaces(t *testing.T) {
 				testInterface(t, "vmnet8", running, "172.16.80.1/24"),
 				testInterface(t, "vnic0", running, "10.211.55.2/24"),
 				testInterface(t, "vboxnet0", running, "192.168.56.1/24"),
+				testInterface(t, "VMware Network Adapter VMnet8", running, "192.168.80.1/24"),
 			},
 			[]string{},
+		},
+		"Windows VirtualBox host-only adapter": {
+			[]*transport.Interface{testInterface(t, "VirtualBox Host-Only Network #2", running, "192.168.57.1/24")},
+			[]string{"VirtualBox Host-Only Network #2 192.168.57.1"},
+		},
+		"anycast address": {
+			[]*transport.Interface{testInterface(t, "Ethernet", running, "192.168.1.20/24", "2001:db8:1:2::")},
+			[]string{"Ethernet 192.168.1.20", "Ethernet 2001:db8:1:2::"},
 		},
 		"this-network IPv4": {
 			[]*transport.Interface{testInterface(t, "en0", running, "0.0.0.5/8", "192.168.1.20/24")},
