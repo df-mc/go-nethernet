@@ -601,8 +601,8 @@ const maxMessageSize = 262143
 // in place of pion's 1 MiB. A message is delivered only once all of its fragments fit the buffer.
 const vanillaSCTPReceiveWindow = 5 << 20
 
-// NewSettingEngine returns a [webrtc.SettingEngine] with vanilla's SCTP receive window, which gathers host
-// candidates only on the addresses hostInterfaces keeps.
+// NewSettingEngine returns a [webrtc.SettingEngine] with vanilla's SCTP receive window, and a network that offers
+// no host candidate for a stopped or virtual machine adapter. SetNet on the result replaces that network.
 func NewSettingEngine() webrtc.SettingEngine {
 	var settings webrtc.SettingEngine
 	settings.SetSCTPMaxReceiveBufferSize(vanillaSCTPReceiveWindow)
