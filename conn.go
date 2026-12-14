@@ -21,6 +21,8 @@ import (
 
 	"github.com/pion/ice/v5"
 	"github.com/pion/sdp/v3"
+	"github.com/pion/transport/v5"
+	"github.com/pion/transport/v5/stdnet"
 	"github.com/pion/webrtc/v5"
 )
 
@@ -599,11 +601,68 @@ const maxMessageSize = 262143
 // in place of pion's 1 MiB. A message is delivered only once all of its fragments fit the buffer.
 const vanillaSCTPReceiveWindow = 5 << 20
 
-// NewSettingEngine returns a [webrtc.SettingEngine] with vanilla's SCTP receive window.
+// NewSettingEngine returns a [webrtc.SettingEngine] with vanilla's SCTP receive window and a network that skips
+// stopped interfaces, known VM adapters and MAC-derived IPv6 addresses. Use SetNet to override the network
+// if this removes the only IPv6 route.
 func NewSettingEngine() webrtc.SettingEngine {
 	var settings webrtc.SettingEngine
 	settings.SetSCTPMaxReceiveBufferSize(vanillaSCTPReceiveWindow)
+	settings.SetNet(&hostNet{})
 	return settings
+}
+
+// hostNet is the system network as hostInterfaces lists it. It reads the interfaces on every call, so one
+// value serves every connection of a [webrtc.API] and follows a change of network.
+type hostNet struct{ stdnet.Net }
+
+func (*hostNet) Interfaces() ([]*transport.Interface, error) {
+	system, err := stdnet.NewNet()
+	if err != nil {
+		return nil, err
+	}
+	all, _ := system.Interfaces()
+	return hostInterfaces(all), nil
+}
+
+// hostInterfaces returns the running interfaces of all, without the host-only adapters of virtual machines,
+// each with the addresses that hostAddress keeps.
+func hostInterfaces(all []*transport.Interface) []*transport.Interface {
+	hosts := make([]*transport.Interface, 0, len(all))
+	for _, ifc := range all {
+		name := ifc.Name
+		if ifc.Flags&net.FlagRunning == 0 || strings.HasPrefix(name, "vmnet") || strings.HasPrefix(name, "vnic") ||
+			strings.HasPrefix(name, "vboxnet") || strings.HasPrefix(name, "VMware Network Adapter") {
+			continue
+		}
+		host := transport.NewInterface(ifc.Interface)
+		addrs, _ := ifc.Addrs()
+		for _, addr := range addrs {
+			if hostAddress(addr) {
+				host.AddAddress(addr)
+			}
+		}
+		hosts = append(hosts, host)
+	}
+	return hosts
+}
+
+// hostAddress reports whether addr is worth a host candidate. 0.0.0.0/8 is not, and neither is an IPv6 address
+// with the EUI-64 identifier of a universal MAC, which would tell every peer the adapter's hardware address.
+func hostAddress(addr net.Addr) bool {
+	ipNet, ok := addr.(*net.IPNet)
+	if !ok {
+		return true
+	}
+	ip := ipNet.IP
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4[0] != 0
+	}
+	return !macDerived(ip)
+}
+
+// macDerived reports whether ip is an IPv6 address with the EUI-64 identifier of a universal MAC.
+func macDerived(ip net.IP) bool {
+	return len(ip) == net.IPv6len && ip[8]&0x02 != 0 && ip[11] == 0xff && ip[12] == 0xfe
 }
 
 // ParseDescription parses a [sdp.SessionDescription] signaled from a remote connection.
@@ -717,7 +776,7 @@ func ParseDescription(d *sdp.SessionDescription) (*Description, error) {
 }
 
 // gatherCandidates blocks until local ICE gathering completes and returns every
-// candidate produced by the gatherer.
+// candidate produced by the gatherer that signaledCandidate signals.
 //
 // It is used for non-trickle ICE, where all local candidates must be known
 // before the offer or answer is encoded so they can be embedded into the SDP.
@@ -732,7 +791,9 @@ func (conn *Conn) gatherCandidates(ctx context.Context) ([]webrtc.ICECandidate, 
 			close(complete)
 			return
 		}
-		candidates = append(candidates, *candidate)
+		if signaled, ok := signaledCandidate(*candidate); ok {
+			candidates = append(candidates, signaled)
+		}
 	})
 	if err := conn.gatherer.Gather(); err != nil {
 		return nil, fmt.Errorf("start gathering local candidates: %w", err)
@@ -745,6 +806,21 @@ func (conn *Conn) gatherCandidates(ctx context.Context) ([]webrtc.ICECandidate, 
 	case <-conn.ctx.Done():
 		return nil, context.Cause(conn.ctx)
 	}
+}
+
+// signaledCandidate returns a local candidate as signaled to the remote peer, and false for a server-reflexive
+// one with a MAC-derived address, which is not signaled. A MAC-derived related address is blanked.
+func signaledCandidate(candidate webrtc.ICECandidate) (webrtc.ICECandidate, bool) {
+	if candidate.Typ == webrtc.ICECandidateTypeSrflx && macDerived(net.ParseIP(candidate.Address)) {
+		return candidate, false
+	}
+	if macDerived(net.ParseIP(candidate.RelatedAddress)) {
+		candidate.RelatedAddress, candidate.RelatedPort = "0.0.0.0", 0
+		if ip, err := netip.ParseAddr(candidate.Address); err == nil && ip.Is6() {
+			candidate.RelatedAddress = "::"
+		}
+	}
+	return candidate, true
 }
 
 // trickleCandidates starts local ICE gathering for trickle ICE and signals each
@@ -761,9 +837,13 @@ func (conn *Conn) trickleCandidates(signaling Signaling) error {
 			conn.log.Debug("end of candidate")
 			return
 		}
+		signaled, ok := signaledCandidate(*candidate)
+		if !ok {
+			return
+		}
 		// Signal the local candidate in a goroutine so candidate gathering is never blocked by signaling.
 		// It uses [Conn.Context] as the parent context so signaling stops once the connection is closed.
-		go conn.trickleCandidate(signaling, formatICECandidate(int(candidateIndex.Add(1)-1), *candidate, conn.description.ICE, true))
+		go conn.trickleCandidate(signaling, formatICECandidate(int(candidateIndex.Add(1)-1), signaled, conn.description.ICE, true))
 	})
 	return conn.gatherer.Gather()
 }

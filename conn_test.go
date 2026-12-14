@@ -6,6 +6,7 @@ import (
 	"net"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -403,5 +404,57 @@ func TestLatencyExcludesDelayedAcknowledgement(t *testing.T) {
 	const limit = interval / 5
 	if latency := clientConn.Latency(); latency <= 0 || latency >= limit {
 		t.Fatalf("Latency() = %v, want within (0, %v); SCTP SRTT is %.1fms", latency, limit, clientConn.sctp.Stats().SmoothedRoundTripTime*1000)
+	}
+}
+
+// No MAC-derived address a STUN server saw is signaled, nor a MAC-derived related address.
+func TestSignaledCandidateHidesLocalAddress(t *testing.T) {
+	t.Parallel()
+	const mac, local, near, shifted = "2001:db8:5:6:21c:91ff:fe5e:7d11", "2001:db8:5:6:1c:91ff:fe5e:7d11", "2001:db8:5:6:21c:91ff:ee5e:7d11", "2001:db8:5:6:2ff:fe1c:915e:7d11"
+	candidate := func(typ webrtc.ICECandidateType, address, related string) webrtc.ICECandidate {
+		return webrtc.ICECandidate{Foundation: "1", Protocol: webrtc.ICEProtocolUDP, Address: address, Port: 50000, Typ: typ, RelatedAddress: related, RelatedPort: 41000}
+	}
+	const host, srflx, relay = webrtc.ICECandidateTypeHost, webrtc.ICECandidateTypeSrflx, webrtc.ICECandidateTypeRelay
+
+	for name, test := range map[string]struct {
+		candidate webrtc.ICECandidate
+		// want is the related address signaled with a port, or blank with port 0. No address is not signaled.
+		want string
+	}{
+		"MAC-derived srflx":               {candidate(srflx, mac, "::"), ""},
+		"locally administered srflx":      {candidate(srflx, local, "::"), "::"},
+		"near-miss srflx":                 {candidate(srflx, near, "::"), "::"},
+		"shifted srflx":                   {candidate(srflx, shifted, "::"), "::"},
+		"IPv4 srflx":                      {candidate(srflx, "203.0.113.7", "192.168.1.20"), "192.168.1.20"},
+		"srflx from a MAC-derived socket": {candidate(srflx, "2001:db8::7", mac), "::"},
+		"caller's MAC-derived host":       {candidate(host, mac, ""), ""},
+		"relay":                           {candidate(relay, "203.0.113.7", "198.51.100.20"), "198.51.100.20"},
+		"relay on a MAC-derived server":   {candidate(relay, mac, "::"), "::"},
+		"relay over a MAC-derived TCP":    {candidate(relay, "203.0.113.7", mac), "0.0.0.0"},
+		"IPv6 relay over MAC-derived TCP": {candidate(relay, "2001:db8::7", mac), "::"},
+		"relay over near-miss TCP":        {candidate(relay, "203.0.113.7", near), near},
+	} {
+		got, signaled := signaledCandidate(test.candidate)
+		if wantSignaled := test.want != "" || test.candidate.Typ == host; signaled != wantSignaled {
+			t.Errorf("%s: signaled = %v, want %v", name, signaled, wantSignaled)
+			continue
+		}
+		if !signaled {
+			continue
+		}
+		wantPort := uint16(41000)
+		if test.want != test.candidate.RelatedAddress {
+			wantPort = 0
+		}
+		if got.Address != test.candidate.Address || got.RelatedAddress != test.want || got.RelatedPort != wantPort {
+			t.Errorf("%s: signaled %s with related address %s:%d, want %s with %s:%d", name, got.Address, got.RelatedAddress, got.RelatedPort, test.candidate.Address, test.want, wantPort)
+		}
+		line := formatICECandidate(0, got, webrtc.ICEParameters{UsernameFragment: "u"}, true)
+		if parsed, err := parseRemoteCandidate(line); err != nil || parsed.Address != got.Address || (got.Typ != host && parsed.RelatedAddress != got.RelatedAddress) {
+			t.Errorf("%s: signaled candidate %q parses as %+v, %v", name, line, parsed, err)
+		}
+		if got.Typ != host && strings.Contains(strings.SplitN(line, " raddr ", 2)[1], mac) {
+			t.Errorf("%s: signaled candidate %q names a MAC-derived related address", name, line)
+		}
 	}
 }
