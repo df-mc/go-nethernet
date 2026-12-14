@@ -1,9 +1,11 @@
 package nethernet
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"net"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -259,5 +261,169 @@ func TestHostNetReadsSystemInterfaces(t *testing.T) {
 	}
 	if got, want := hostAddresses(listed), hostAddresses(hostInterfaces(all)); len(got) == 0 || !slices.Equal(got, want) {
 		t.Fatalf("Interfaces() lists %q, want %q", got, want)
+	}
+}
+
+// stunMapped answers every STUN Binding request sent to the returned URL with mapped as the address it saw.
+// It listens on IPv4, so a test needs no IPv6 route to be told of an IPv6 address.
+func stunMapped(t *testing.T, mapped netip.AddrPort) string {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	go func() {
+		b := make([]byte, 1500)
+		for {
+			n, from, err := conn.ReadFromUDP(b)
+			if err != nil {
+				return
+			}
+			if n < 20 {
+				continue
+			}
+			// The success response of the request, to its transaction, carrying an IPv6 XOR-MAPPED-ADDRESS.
+			reply := append([]byte{0x01, 0x01, 0, 24}, b[4:20]...)
+			reply = binary.BigEndian.AppendUint16(append(reply, 0, 0x20, 0, 20, 0, 2), mapped.Port()^0x2112)
+			for i, octet := range mapped.Addr().As16() {
+				reply = append(reply, octet^b[4+i])
+			}
+			_, _ = conn.WriteToUDP(reply, from)
+		}
+	}()
+	return "stun:" + conn.LocalAddr().String()
+}
+
+// stunSignaling names a STUN server to its end of a memorySignaling pair and keeps the data that end signals.
+type stunSignaling struct {
+	*memorySignaling
+	url  string
+	mu   sync.Mutex
+	sent []string
+}
+
+func (s *stunSignaling) Credentials(context.Context) (*Credentials, error) {
+	return &Credentials{ICEServers: []ICEServer{{URLs: []string{s.url}}}}, nil
+}
+
+func (s *stunSignaling) Signal(ctx context.Context, signal *Signal) error {
+	s.mu.Lock()
+	s.sent = append(s.sent, signal.Type+" "+signal.Data)
+	s.mu.Unlock()
+	return s.memorySignaling.Signal(ctx, signal)
+}
+
+// data returns every signal sent so far, one after another.
+func (s *stunSignaling) data() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return strings.Join(s.sent, "\n")
+}
+
+// gatheredSrflx waits for conn to finish gathering and reports whether it gathered a server-reflexive
+// candidate with the given address.
+func gatheredSrflx(t *testing.T, conn *Conn, address string) bool {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); conn.gatherer.State() != webrtc.ICEGathererStateComplete; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("gathering did not complete")
+		}
+	}
+	return slices.ContainsFunc(conn.LocalAddr().(*Addr).Candidates, func(c webrtc.ICECandidate) bool {
+		return c.Typ == webrtc.ICECandidateTypeSrflx && c.Address == address
+	})
+}
+
+// The address a STUN server saw is signaled in the offer, the answer and the trickled candidates, unless it is
+// MAC-derived. The gatherer reports it either way, and the connection opens.
+func TestSTUNResultSignaledUnlessMACDerived(t *testing.T) {
+	for address, signaled := range map[string]bool{
+		"2001:db8:5:6:21c:91ff:fe5e:7d11":  false,
+		"2001:db8:5:6:1c:91ff:fe5e:7d11":   true, // Of a locally administered MAC.
+		"2001:db8:5:6:8d4f:6a1b:22c9:5e03": true,
+	} {
+		for _, bundled := range []bool{false, true} {
+			url := stunMapped(t, netip.AddrPortFrom(netip.MustParseAddr(address), 40000))
+			c, s := newMemorySignalingPair("1", "2")
+			client, server := &stunSignaling{memorySignaling: c, url: url}, &stunSignaling{memorySignaling: s, url: url}
+			l, err := (ListenConfig{DisableTrickleICE: bundled, AllowAnonymous: true}).Listen(server)
+			if err != nil {
+				t.Fatal(err)
+			}
+			accepted := make(chan *Conn, 1)
+			go func() {
+				if conn, err := l.Accept(); err == nil {
+					accepted <- conn.(*Conn)
+				}
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			dialed, err := (Dialer{DisableTrickleICE: bundled}).DialContext(ctx, "2", client)
+			if err != nil {
+				t.Fatalf("%s bundled=%v: DialContext() error = %v", address, bundled, err)
+			}
+			var listened *Conn
+			select {
+			case listened = <-accepted:
+			case <-ctx.Done():
+				t.Fatalf("%s bundled=%v: Accept() timed out", address, bundled)
+			}
+			if !gatheredSrflx(t, dialed, address) || !gatheredSrflx(t, listened, address) {
+				t.Errorf("%s bundled=%v: the gatherers do not report the server-reflexive candidate", address, bundled)
+			}
+			// Every candidate is gathered by now, and a trickled one is signaled far within this bound.
+			time.Sleep(100 * time.Millisecond)
+
+			for side, signaling := range map[string]*stunSignaling{"dialer": client, "listener": server} {
+				data := signaling.data()
+				if !strings.Contains(data, "typ host") {
+					t.Errorf("%s bundled=%v: the %s signaled no host candidate", address, bundled, side)
+				}
+				if got := strings.Count(data, " "+address+" ") == 1; got != signaled {
+					t.Errorf("%s bundled=%v: the %s signaled the address = %v, want %v", address, bundled, side, got, signaled)
+				}
+			}
+			cancel()
+			_ = dialed.Close()
+			_ = l.Close()
+			c.close()
+			s.close()
+		}
+	}
+}
+
+// A listener that bundles its candidates still answers when all it gathered is a MAC-derived address a STUN
+// server saw, and the answer does not name it.
+func TestListenerAnswersWithoutMACDerivedSTUNResult(t *testing.T) {
+	const address = "2001:db8:5:6:21c:91ff:fe5e:7d11"
+	c, s := newMemorySignalingPair("1", "2")
+	defer c.close()
+	defer s.close()
+	server := &stunSignaling{memorySignaling: s, url: stunMapped(t, netip.AddrPortFrom(netip.MustParseAddr(address), 40000))}
+
+	// A machine with no usable interface gathers no host candidate.
+	settings := NewSettingEngine()
+	settings.SetNet(&listedNet{})
+	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+	l, err := (ListenConfig{API: webrtc.NewAPI(webrtc.WithSettingEngine(settings)), DisableTrickleICE: true, AllowAnonymous: true}).Listen(server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = (Dialer{}).DialContext(ctx, "2", c)
+	}()
+	for server.data() == "" && ctx.Err() == nil {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if data := server.data(); !strings.HasPrefix(data, SignalTypeAnswer+" ") || strings.Contains(data, address) {
+		kind, _, _ := strings.Cut(data, " ")
+		t.Fatalf("listener signaled %s, naming the address = %v, want %s without it", kind, strings.Contains(data, address), SignalTypeAnswer)
 	}
 }

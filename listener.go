@@ -473,7 +473,7 @@ func (n *listenerNegotiator) handleOffer(signal *Signal) error {
 		if err != nil {
 			return wrapSignalError(fmt.Errorf("gather local candidates: %w", err), ErrorCodeICE)
 		}
-		if len(c.description.Candidates) == 0 {
+		if local, _ := c.gatherer.GetLocalCandidates(); len(local) == 0 {
 			// We may have run out of UDP ports configured in the WebRTC API.
 			return wrapSignalError(errors.New("no local candidates were gathered"), ErrorCodeICE)
 		}
