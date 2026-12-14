@@ -645,26 +645,18 @@ func hostInterfaces(all []*transport.Interface) []*transport.Interface {
 	return hosts
 }
 
-// hostAddress reports whether addr is worth a host candidate. 0.0.0.0/8 is not, and neither is a MAC-derived
-// IPv6 address, which would tell every peer the adapter's hardware address.
+// hostAddress reports whether addr is worth a host candidate. 0.0.0.0/8 is not, and neither is an IPv6 address
+// with the EUI-64 identifier of a universal MAC, which would tell every peer the adapter's hardware address.
 func hostAddress(addr net.Addr) bool {
-	ip := addrIP(addr)
+	ipNet, ok := addr.(*net.IPNet)
+	if !ok {
+		return true
+	}
+	ip := ipNet.IP
 	if ip4 := ip.To4(); ip4 != nil {
 		return ip4[0] != 0
 	}
-	return !macDerived(ip)
-}
-
-func addrIP(addr net.Addr) net.IP {
-	if ipNet, ok := addr.(*net.IPNet); ok {
-		return ipNet.IP
-	}
-	return nil
-}
-
-// macDerived reports whether ip is an IPv6 address with an EUI-64 interface identifier of a universal MAC.
-func macDerived(ip net.IP) bool {
-	return len(ip) == net.IPv6len && ip[8]&0x02 != 0 && ip[11] == 0xff && ip[12] == 0xfe
+	return len(ip) != net.IPv6len || ip[8]&0x02 == 0 || ip[11] != 0xff || ip[12] != 0xfe
 }
 
 // ParseDescription parses a [sdp.SessionDescription] signaled from a remote connection.

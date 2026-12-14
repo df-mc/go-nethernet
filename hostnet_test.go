@@ -6,6 +6,7 @@ import (
 	"net"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -37,7 +38,8 @@ func hostAddresses(ifaces []*transport.Interface) []string {
 	for _, ifc := range ifaces {
 		addrs, _ := ifc.Addrs()
 		for _, addr := range addrs {
-			listed = append(listed, ifc.Name+" "+addrIP(addr).String())
+			ip, _, _ := strings.Cut(addr.String(), "/")
+			listed = append(listed, ifc.Name+" "+ip)
 		}
 	}
 	slices.Sort(listed)
