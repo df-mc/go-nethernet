@@ -606,33 +606,26 @@ func NewSettingEngine() webrtc.SettingEngine {
 	return settings
 }
 
-// ParseDescription parses a [sdp.SessionDescription] signaled from a remote connection.
-// It transforms the fields of the [sdp.SessionDescription] into a Description, which can be
-// used to start ICE, DTLS, and SCTP transports for a Conn.
-//
-// The function ensures for required attributes: 'ice-ufrag', 'ice-pwd','fingerprint', 'setup'
-// and 'max-message-size'. An error may be returned if any of these attributes are missing or invalid.
+// ParseDescription returns the remote transport parameters for a single media section.
+// Non-empty media-level ICE credentials and DTLS attributes override session defaults.
 func ParseDescription(d *sdp.SessionDescription) (*Description, error) {
 	if len(d.MediaDescriptions) != 1 {
 		return nil, fmt.Errorf("unexpected number of media descriptions: %d, expected 1", len(d.MediaDescriptions))
 	}
 	m := d.MediaDescriptions[0]
 
-	ufrag, ok := m.Attribute("ice-ufrag")
+	ufrag, ok := descriptionAttribute(d, m, "ice-ufrag")
 	if !ok {
 		return nil, errors.New("missing ice-ufrag attribute")
 	}
-	pwd, ok := m.Attribute("ice-pwd")
+	pwd, ok := descriptionAttribute(d, m, "ice-pwd")
 	if !ok {
 		return nil, errors.New("missing ice-pwd attribute")
 	}
 
-	attr, ok := m.Attribute("fingerprint")
+	attr, ok := descriptionAttribute(d, m, "fingerprint")
 	if !ok {
-		attr, ok = d.Attribute("fingerprint")
-		if !ok {
-			return nil, errors.New("missing fingerprint attribute")
-		}
+		return nil, errors.New("missing fingerprint attribute")
 	}
 	fingerprint := strings.Split(attr, " ")
 	if len(fingerprint) != 2 {
@@ -654,7 +647,7 @@ func ParseDescription(d *sdp.SessionDescription) (*Description, error) {
 		}
 	}
 
-	attr, ok = m.Attribute("setup")
+	attr, ok = descriptionAttribute(d, m, "setup")
 	if !ok {
 		return nil, errors.New("missing setup attribute")
 	}
@@ -670,13 +663,13 @@ func ParseDescription(d *sdp.SessionDescription) (*Description, error) {
 		return nil, fmt.Errorf("invalid setup attribute: %s", attr)
 	}
 
-	attr, ok = m.Attribute("max-message-size")
-	if !ok {
-		return nil, errors.New("missing max-message-size attribute")
-	}
-	maxMessageSize, err := strconv.ParseUint(attr, 10, 32)
-	if err != nil {
-		return nil, fmt.Errorf("parse max-message-size attribute as uint32: %w", err)
+	// RFC 8841 §6.1 defaults to 64 KiB. Passing zero to Pion would lose one byte.
+	maxMessageSize := uint64(64 << 10)
+	if attr, ok = m.Attribute("max-message-size"); ok {
+		var err error
+		if maxMessageSize, err = strconv.ParseUint(attr, 10, 32); err != nil {
+			return nil, fmt.Errorf("parse max-message-size attribute as uint32: %w", err)
+		}
 	}
 	if maxMessageSize <= 1 {
 		return nil, fmt.Errorf("max-message-size attribute must exceed one byte: %d", maxMessageSize)
@@ -714,6 +707,15 @@ func ParseDescription(d *sdp.SessionDescription) (*Description, error) {
 		Identity:   identity,
 		Candidates: candidates,
 	}, nil
+}
+
+// descriptionAttribute returns the non-empty media-level value of key, or the session-level one libwebrtc also accepts.
+func descriptionAttribute(d *sdp.SessionDescription, m *sdp.MediaDescription, key string) (string, bool) {
+	value, ok := m.Attribute(key)
+	if !ok || value == "" {
+		value, _ = d.Attribute(key)
+	}
+	return value, value != ""
 }
 
 // gatherCandidates blocks until local ICE gathering completes and returns every
