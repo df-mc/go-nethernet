@@ -718,23 +718,6 @@ func descriptionAttribute(d *sdp.SessionDescription, m *sdp.MediaDescription, ke
 	return value, value != ""
 }
 
-// attributeKeys returns the keys of attrs, without their values, for diagnosing an unusable description.
-func attributeKeys(attrs []sdp.Attribute) []string {
-	keys := make([]string, len(attrs))
-	for i, attr := range attrs {
-		keys[i] = attr.Key
-	}
-	return keys
-}
-
-// answerMediaKeys returns the attribute keys of the first media section, if there is one.
-func answerMediaKeys(d *sdp.SessionDescription) []string {
-	if len(d.MediaDescriptions) == 0 {
-		return nil
-	}
-	return attributeKeys(d.MediaDescriptions[0].Attributes)
-}
-
 // gatherCandidates blocks until local ICE gathering completes and returns every
 // candidate produced by the gatherer.
 //
